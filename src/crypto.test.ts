@@ -1,11 +1,11 @@
-// Interop test: data sealed with libsodium, exactly as SealForm's browser does
+// Interop test: data sealed with libsodium, exactly as KluchForms's browser does
 // it, must open with the relay's @noble implementation. Run: npm test
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import sodium from 'libsodium-wrappers-sumo'
 import { decryptSubmission, fromB64, sealOpen, toB64 } from './crypto.ts'
 
-test('relay opens what the SealForm browser seals', async () => {
+test('relay opens what the KluchForms browser seals', async () => {
   await sodium.ready
   const s = sodium
   const relay = s.crypto_box_keypair() // the relay's own key pair
@@ -20,7 +20,7 @@ test('relay opens what the SealForm browser seals', async () => {
   const nonce = s.randombytes_buf(24)
   const ct = s.crypto_aead_xchacha20poly1305_ietf_encrypt(
     new TextEncoder().encode(JSON.stringify({ v: 1, answers, submitted_at: 0 })),
-    'sealform:response:v1:form-9:3',
+    'kluchforms:response:v1:form-9:3',
     null,
     nonce,
     responseKey,

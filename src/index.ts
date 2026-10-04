@@ -1,20 +1,20 @@
 /**
- * SealForm relay: a Cloudflare Worker that YOU run, holding the only key that
+ * KluchForms relay: a Cloudflare Worker that YOU run, holding the only key that
  * lets an integration read your form's responses.
  *
- * SealForm sends it ciphertext; it decrypts here, inside your Cloudflare
+ * KluchForms sends it ciphertext; it decrypts here, inside your Cloudflare
  * account, and forwards the answers to your WEBHOOK_URL: plain JSON for Zapier,
- * Make, n8n or your API; a chat message for Slack, Discord and Google Chat. SealForm never sees the plaintext or where it goes.
+ * Make, n8n or your API; a chat message for Slack, Discord and Google Chat. KluchForms never sees the plaintext or where it goes.
  *
- * Nothing to copy from SealForm: on first start the relay makes its own key
+ * Nothing to copy from KluchForms: on first start the relay makes its own key
  * pair and keeps the private key in a Durable Object in your account. When you
  * connect it, your browser seals the form's key to the relay's public key.
  *
  * Settings:
  *   WEBHOOK_URL          (secret) where decrypted responses go
- *   SEALFORM_ORIGIN      (var) SealForm to trust, default https://sealform.co
- *   SEALFORM_PUBLIC_KEY  (var, optional) pin SealForm's delivery key instead of
- *                        fetching it; needed when SealForm isn't reachable
+ *   KLUCHFORMS_ORIGIN      (var) KluchForms to trust, default https://kluchforms.com
+ *   KLUCHFORMS_PUBLIC_KEY  (var, optional) pin KluchForms's delivery key instead of
+ *                        fetching it; needed when KluchForms isn't reachable
  *                        from Cloudflare, e.g. local development
  *   WEBHOOK_FORMAT       (var, optional) slack | discord | google_chat | teams | json,
  *                        when the guess from WEBHOOK_URL is wrong
@@ -29,8 +29,8 @@ import { bodyFor, targetFor, type Readable } from './format'
 export interface Env {
   KEYS: DurableObjectNamespace<RelayKeys>
   WEBHOOK_URL: string
-  SEALFORM_ORIGIN?: string
-  SEALFORM_PUBLIC_KEY?: string
+  KLUCHFORMS_ORIGIN?: string
+  KLUCHFORMS_PUBLIC_KEY?: string
   WEBHOOK_SERVICE?: Fetcher
   /** Optional: slack, discord, google_chat, teams or json. Otherwise guessed from WEBHOOK_URL. */
   WEBHOOK_FORMAT?: string
@@ -54,18 +54,18 @@ async function relaySecretKey(env: Env): Promise<Uint8Array> {
   return env.KEYS.get(env.KEYS.idFromName('relay')).secretKey()
 }
 
-let cachedSealformKey: { key: Uint8Array; at: number } | null = null
+let cachedKluchformsKey: { key: Uint8Array; at: number } | null = null
 
-/** SealForm's Ed25519 delivery key: pinned by config, else fetched and cached. */
-async function sealformKey(env: Env, forceRefresh = false): Promise<Uint8Array> {
-  if (env.SEALFORM_PUBLIC_KEY) return fromB64(env.SEALFORM_PUBLIC_KEY)
-  if (!forceRefresh && cachedSealformKey && Date.now() - cachedSealformKey.at < 3600_000) return cachedSealformKey.key
-  const origin = (env.SEALFORM_ORIGIN || 'https://sealform.co').replace(/\/$/, '')
-  const res = await fetch(`${origin}/.well-known/sealform-delivery-key`)
-  if (!res.ok) throw new Error(`could not fetch SealForm key (HTTP ${res.status})`)
+/** KluchForms's Ed25519 delivery key: pinned by config, else fetched and cached. */
+async function kluchformsKey(env: Env, forceRefresh = false): Promise<Uint8Array> {
+  if (env.KLUCHFORMS_PUBLIC_KEY) return fromB64(env.KLUCHFORMS_PUBLIC_KEY)
+  if (!forceRefresh && cachedKluchformsKey && Date.now() - cachedKluchformsKey.at < 3600_000) return cachedKluchformsKey.key
+  const origin = (env.KLUCHFORMS_ORIGIN || 'https://kluchforms.com').replace(/\/$/, '')
+  const res = await fetch(`${origin}/.well-known/kluchforms-delivery-key`)
+  if (!res.ok) throw new Error(`could not fetch KluchForms key (HTTP ${res.status})`)
   const body = (await res.json()) as { public_key: string }
-  cachedSealformKey = { key: fromB64(body.public_key), at: Date.now() }
-  return cachedSealformKey.key
+  cachedKluchformsKey = { key: fromB64(body.public_key), at: Date.now() }
+  return cachedKluchformsKey.key
 }
 
 type Field = { id: string; type: string; label: string }
@@ -100,11 +100,11 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
 
-    // Health check: SealForm compares this public key with the one it
+    // Health check: KluchForms compares this public key with the one it
     // registered, so a mistyped URL or someone else's relay is refused.
     if (request.method === 'GET' && url.pathname === '/') {
       return json({
-        service: 'sealform-relay',
+        service: 'kluchforms-relay',
         ok: true,
         public_key: toB64(publicKeyFor(await relaySecretKey(env))),
         webhook_configured: Boolean(env.WEBHOOK_URL),
@@ -115,11 +115,11 @@ export default {
     if (request.method !== 'POST' || url.pathname !== '/deliver') return json({ error: 'not found' }, 404)
     if (!env.WEBHOOK_URL) return json({ error: 'WEBHOOK_URL is not set' }, 500)
 
-    // Only SealForm can make the relay decrypt: deliveries carry an Ed25519
-    // signature over "<timestamp>.<body>" from SealForm's delivery key.
+    // Only KluchForms can make the relay decrypt: deliveries carry an Ed25519
+    // signature over "<timestamp>.<body>" from KluchForms's delivery key.
     const body = await request.text()
-    const ts = Number(request.headers.get('x-sealform-timestamp') ?? '0')
-    const sigB64 = request.headers.get('x-sealform-signature') ?? ''
+    const ts = Number(request.headers.get('x-kluchforms-timestamp') ?? '0')
+    const sigB64 = request.headers.get('x-kluchforms-signature') ?? ''
     if (!ts || Math.abs(Date.now() / 1000 - ts) > MAX_SKEW_SECS) return json({ error: 'stale request' }, 401)
     const message = new TextEncoder().encode(`${ts}.${body}`)
     let sig: Uint8Array
@@ -130,12 +130,12 @@ export default {
     }
     const verify = async (refresh: boolean) => {
       try {
-        return sig.length === 64 && ed25519.verify(sig, message, await sealformKey(env, refresh))
+        return sig.length === 64 && ed25519.verify(sig, message, await kluchformsKey(env, refresh))
       } catch {
         return false
       }
     }
-    // One refetch covers SealForm rotating its key.
+    // One refetch covers KluchForms rotating its key.
     if (!(await verify(false)) && !(await verify(true))) return json({ error: 'bad signature' }, 401)
 
     let delivery: Delivery
@@ -158,7 +158,7 @@ export default {
     }
 
     const out: Readable = {
-      source: 'sealform',
+      source: 'kluchforms',
       form: { id: delivery.form.id, title: delivery.form.title },
       submission_id: delivery.submission.id,
       submitted_at: new Date(submittedAt || delivery.submission.created_at * 1000).toISOString(),
@@ -166,11 +166,11 @@ export default {
     }
     const init = {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'user-agent': 'sealform-relay/1' },
+      headers: { 'content-type': 'application/json', 'user-agent': 'kluchforms-relay/1' },
       body: JSON.stringify(bodyFor(targetFor(env.WEBHOOK_URL, env.WEBHOOK_FORMAT), out)),
     }
     const res = env.WEBHOOK_SERVICE ? await env.WEBHOOK_SERVICE.fetch(env.WEBHOOK_URL, init) : await fetch(env.WEBHOOK_URL, init)
-    // Only the status goes back to SealForm, never the plaintext.
+    // Only the status goes back to KluchForms, never the plaintext.
     return json({ delivered: res.ok, webhook_status: res.status }, res.ok ? 200 : 502)
   },
 }

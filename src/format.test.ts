@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { answerText, bodyFor, targetFor, type Readable } from './format.ts'
 
 const r: Readable = {
-  source: 'sealform',
+  source: 'kluchforms',
   form: { id: 'f', title: 'Patient intake' },
   submission_id: 's',
   submitted_at: '2026-09-28T00:00:00.000Z',
@@ -46,7 +46,7 @@ test('long responses are cut to the chat limit', () => {
   const big = { ...r, answers: Array.from({ length: 200 }, (_, i) => ({ id: `${i}`, question: `Q${i}`, type: 'long_text', answer: 'x'.repeat(100) })) }
   const d = bodyFor('discord', big) as { content: string }
   assert.ok(d.content.length <= 2000)
-  assert.match(d.content, /more answers in SealForm/)
+  assert.match(d.content, /more answers in KluchForms/)
 })
 
 test('webhooks get flat fields keyed by question', () => {
