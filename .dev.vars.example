@@ -1,3 +1,9 @@
 # Where decrypted responses go: your Zapier "Catch Hook", Make, Slack incoming
 # webhook, or your own https endpoint.
 WEBHOOK_URL=
+
+# Owner pairing code: at least 32 random characters that you make up and keep
+# (a password manager, or `openssl rand -hex 32`). You enter it in KluchForms to
+# connect this relay and to retry held deliveries. KluchForms never stores it.
+# Without it the relay refuses to pair.
+RELAY_PAIRING_TOKEN=

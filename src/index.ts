@@ -24,11 +24,16 @@
 import { DurableObject } from 'cloudflare:workers'
 import { ed25519, x25519 } from '@noble/curves/ed25519.js'
 import { decryptSubmission, fromB64, publicKeyFor, toB64 } from './crypto'
-import { bodyFor, targetFor, type Readable } from './format'
+import { bodyFor, deliveryFields, targetFor, type Readable } from './format'
+import { sameBinding, validBinding, tokenMatches, type Binding } from './ownership'
+import { sendClassified } from './delivery'
 
 export interface Env {
   KEYS: DurableObjectNamespace<RelayKeys>
   WEBHOOK_URL: string
+  RELAY_PAIRING_TOKEN: string
+  /** Set only when the receiver guarantees deduplication by Idempotency-Key. */
+  WEBHOOK_IDEMPOTENT?: string
   KLUCHFORMS_ORIGIN?: string
   KLUCHFORMS_PUBLIC_KEY?: string
   WEBHOOK_SERVICE?: Fetcher
@@ -42,11 +47,64 @@ export interface Env {
  */
 export class RelayKeys extends DurableObject {
   async secretKey(): Promise<Uint8Array> {
-    const existing = await this.ctx.storage.get<Uint8Array>('relay_sk')
-    if (existing) return new Uint8Array(existing)
-    const sk = x25519.utils.randomSecretKey()
-    await this.ctx.storage.put('relay_sk', sk)
-    return sk
+    return this.ctx.storage.transaction(async tx => {
+      const existing = await tx.get<Uint8Array>('relay_sk')
+      if (existing) return new Uint8Array(existing)
+      const sk = x25519.utils.randomSecretKey()
+      await tx.put('relay_sk', sk)
+      return sk
+    })
+  }
+  async pair(binding: Binding): Promise<boolean> {
+    return this.ctx.storage.transaction(async tx => {
+      const key = `binding:${binding.integration_id}`
+      // IDs are immutable, including expired/revoked bindings. Reconnect with a new ID.
+      if (await tx.get(key)) return false
+      await tx.put(key, { integration_id: binding.integration_id, form_id: binding.form_id, workspace_id: binding.workspace_id, expires_at: Date.now() + 90 * 86400_000, revoked: false })
+      return true
+    })
+  }
+  async bound(binding: Binding): Promise<boolean> {
+    const saved = await this.ctx.storage.get<Binding & { expires_at: number; revoked: boolean }>(`binding:${binding.integration_id}`)
+    return !!saved && !saved.revoked && saved.expires_at > Date.now() && sameBinding(saved, binding)
+  }
+  async revoke(binding: Binding): Promise<boolean> {
+    return this.ctx.storage.transaction(async tx => {
+      const key = `binding:${binding.integration_id}`
+      const saved = await tx.get<Binding>(key)
+      if (!saved || !sameBinding(saved, binding)) return false
+      await tx.put(key, { ...saved, revoked: true, expires_at: 0 })
+      return true
+    })
+  }
+  async claim(key: string, idempotent: boolean): Promise<string> {
+    return this.ctx.storage.transaction(async tx => {
+      const saved = await tx.get<{ state: string; at: number }>(`delivery:${key}`)
+      if (saved?.state === 'done') return 'done'
+      // `failed`: the webhook certainly never got it, so sending again is safe.
+      if (saved && saved.state !== 'failed' && !(idempotent && Date.now() - saved.at > 30_000)) return 'uncertain'
+      await tx.put(`delivery:${key}`, { state: 'sending', at: Date.now() })
+      return 'claimed'
+    })
+  }
+  async finish(key: string, outcome: 'done' | 'uncertain' | 'failed'): Promise<void> {
+    await this.ctx.storage.put(`delivery:${key}`, { state: outcome, at: Date.now() })
+  }
+  /**
+   * Owner-authorized retry. `enabled`: an uncertain record was cleared;
+   * `absent`/`failed`: nothing to clear, a retry is already safe; `done`: the
+   * webhook got it, a retry is answered as a duplicate; `running`: a send may
+   * still be in flight (under a minute old), so nothing changes.
+   */
+  async retry(key: string): Promise<'enabled' | 'absent' | 'failed' | 'done' | 'running'> {
+    return this.ctx.storage.transaction(async tx => {
+      const saved = await tx.get<{ state: string; at: number }>(`delivery:${key}`)
+      if (!saved) return 'absent'
+      if (saved.state === 'done' || saved.state === 'failed') return saved.state
+      if (Date.now() - saved.at < 60_000) return 'running'
+      await tx.delete(`delivery:${key}`)
+      return 'enabled'
+    })
   }
 }
 
@@ -72,6 +130,7 @@ type Field = { id: string; type: string; label: string }
 
 type Delivery = {
   integration_id: string
+  workspace_id: string
   form: { id: string; title: string; schema: { fields?: Field[] } }
   submission: { id: string; key_version: number; sealed_key: string; ciphertext: string; created_at: number }
   sealed_form_sk: string
@@ -86,10 +145,11 @@ const json = (body: unknown, status = 200) =>
 /** Turns decrypted answers into { question, answer } rows, in form order. */
 function readable(delivery: Delivery, answers: Record<string, unknown>) {
   const fields = (delivery.form.schema.fields ?? []).filter((f) => !LAYOUT.has(f.type))
+  for (const id of Object.keys(answers)) if (!fields.some(f => f.id === id)) fields.push({ id, type: 'unknown', label: `Archived field (${id})` })
   return fields.map((f) => {
     let value = answers[f.id] ?? null
     // File answers carry a decryption key: forward name/type/size only.
-    if (f.type === 'file' && Array.isArray(value)) {
+    if (Array.isArray(value) && value.some(x => x && typeof x === 'object' && 'file_id' in x)) {
       value = value.map((x: Record<string, unknown>) => ({ name: x.name, type: x.type, size: x.size }))
     }
     return { id: f.id, question: f.label, type: f.type, answer: value }
@@ -106,18 +166,35 @@ export default {
       return json({
         service: 'kluchforms-relay',
         ok: true,
-        public_key: toB64(publicKeyFor(await relaySecretKey(env))),
+        pairing_required: true,
         webhook_configured: Boolean(env.WEBHOOK_URL),
         webhook_kind: env.WEBHOOK_URL ? targetFor(env.WEBHOOK_URL, env.WEBHOOK_FORMAT) : null,
       })
     }
 
-    if (request.method !== 'POST' || url.pathname !== '/deliver') return json({ error: 'not found' }, 404)
-    if (!env.WEBHOOK_URL) return json({ error: 'WEBHOOK_URL is not set' }, 500)
+    const ownerPath = ['/key', '/pair', '/retry'].includes(url.pathname)
+    if (ownerPath) {
+      if (!(await tokenMatches(request.headers.get('authorization'), env.RELAY_PAIRING_TOKEN))) return json({ error: 'owner pairing code required' }, 403)
+      if (url.pathname === '/key' && request.method === 'POST') return json({ service: 'kluchforms-relay', public_key: toB64(publicKeyFor(await relaySecretKey(env))), webhook_configured: Boolean(env.WEBHOOK_URL) })
+      if (request.method !== 'POST') return json({ error: 'method not allowed' }, 405)
+      const text = await limitedText(request)
+      if (text === null) return json({ error: 'request too large' }, 413)
+      let data: Binding & { submission_id?: string }
+      try { data = JSON.parse(text) } catch { return json({ error: 'invalid JSON' }, 400) }
+      if (!validBinding(data)) return json({ error: 'invalid binding' }, 400)
+      const state = env.KEYS.get(env.KEYS.idFromName('relay'))
+      if (url.pathname === '/pair') return await state.pair(data) ? json({ paired: true, expires_in_days: 90 }) : json({ error: 'binding already exists; reconnect with a new integration' }, 409)
+      if (!(await state.bound(data)) || !data.submission_id || data.submission_id.length > 128) return json({ error: 'invalid retry' }, 400)
+      const outcome = await state.retry(`${data.integration_id}:${data.submission_id}`)
+      return outcome === 'running' ? json({ error: 'delivery may still be running; try again in a minute', state: outcome }, 409) : json({ retry_enabled: true, state: outcome })
+    }
+    if (request.method !== 'POST' || !['/deliver', '/revoke'].includes(url.pathname)) return json({ error: 'not found' }, 404)
+    if (!env.WEBHOOK_URL && url.pathname === '/deliver') return json({ error: 'WEBHOOK_URL is not set' }, 500)
 
     // Only KluchForms can make the relay decrypt: deliveries carry an Ed25519
     // signature over "<timestamp>.<body>" from KluchForms's delivery key.
-    const body = await request.text()
+    const body = await limitedText(request)
+    if (body === null) return json({ error: 'request too large' }, 413)
     const ts = Number(request.headers.get('x-kluchforms-timestamp') ?? '0')
     const sigB64 = request.headers.get('x-kluchforms-signature') ?? ''
     if (!ts || Math.abs(Date.now() / 1000 - ts) > MAX_SKEW_SECS) return json({ error: 'stale request' }, 401)
@@ -139,23 +216,31 @@ export default {
     if (!(await verify(false)) && !(await verify(true))) return json({ error: 'bad signature' }, 401)
 
     let delivery: Delivery
+    try { delivery = JSON.parse(body) } catch { return json({ error: 'invalid JSON' }, 400) }
+    const binding = { integration_id: delivery.integration_id, workspace_id: delivery.workspace_id, form_id: delivery.form?.id }
+    if (!validBinding(binding)) return json({ error: 'invalid binding' }, 400)
+    const state = env.KEYS.get(env.KEYS.idFromName('relay'))
+    if (url.pathname === '/revoke') return await state.revoke(binding) ? json({ revoked: true }) : json({ error: 'unknown binding' }, 403)
+    if (!(await state.bound(binding))) return json({ error: 'unpaired, expired, or revoked relay; reconnect using the owner pairing code' }, 403)
+    if (!delivery.submission?.id || delivery.submission.id.length > 128) return json({ error: 'invalid submission' }, 400)
     let answers: Record<string, unknown>
     let submittedAt: number
     try {
-      delivery = JSON.parse(body)
-      const env2 = decryptSubmission(await relaySecretKey(env), {
-        form_id: delivery.form.id,
-        key_version: delivery.submission.key_version,
-        sealed_form_sk: delivery.sealed_form_sk,
-        sealed_key: delivery.submission.sealed_key,
+      const envelope = decryptSubmission(await relaySecretKey(env), {
+        form_id: delivery.form.id, key_version: delivery.submission.key_version,
+        sealed_form_sk: delivery.sealed_form_sk, sealed_key: delivery.submission.sealed_key,
         ciphertext: delivery.submission.ciphertext,
       })
-      answers = env2.answers
-      submittedAt = env2.submitted_at
+      answers = envelope.answers
+      submittedAt = envelope.submitted_at
+      delivery.form.schema = { fields: deliveryFields(delivery.form.schema?.fields, envelope.schema?.fields) }
     } catch {
-      // Never log the payload: it is encrypted, but keep logs empty on principle.
-      return json({ error: 'could not decrypt; this relay may not be connected to that form' }, 422)
+      return json({ error: 'could not decrypt; reconnect this relay' }, 422)
     }
+    const deliveryId = `${delivery.integration_id}:${delivery.submission.id}`
+    const claim = await state.claim(deliveryId, env.WEBHOOK_IDEMPOTENT === '1')
+    if (claim === 'done') return json({ delivered: true, duplicate: true })
+    if (claim !== 'claimed') return json({ error: 'delivery outcome uncertain; owner must verify receiver and authorize retry' }, 409)
 
     const out: Readable = {
       source: 'kluchforms',
@@ -164,13 +249,56 @@ export default {
       submitted_at: new Date(submittedAt || delivery.submission.created_at * 1000).toISOString(),
       answers: readable(delivery, answers),
     }
-    const init = {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'user-agent': 'kluchforms-relay/1' },
-      body: JSON.stringify(bodyFor(targetFor(env.WEBHOOK_URL, env.WEBHOOK_FORMAT), out)),
+    const payload = JSON.stringify(bodyFor(targetFor(env.WEBHOOK_URL, env.WEBHOOK_FORMAT), out))
+    const send = (body: ReadableStream<Uint8Array>) => {
+      const init = {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'user-agent': 'kluchforms-relay/2', 'idempotency-key': `kluchforms:${deliveryId}` },
+        // Shorter than KluchForms's 15 s wait for the relay, so it hears the outcome.
+        signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+        body,
+      }
+      return env.WEBHOOK_SERVICE ? env.WEBHOOK_SERVICE.fetch(env.WEBHOOK_URL, init) : fetch(env.WEBHOOK_URL, init)
     }
-    const res = env.WEBHOOK_SERVICE ? await env.WEBHOOK_SERVICE.fetch(env.WEBHOOK_URL, init) : await fetch(env.WEBHOOK_URL, init)
-    // Only the status goes back to KluchForms, never the plaintext.
-    return json({ delivered: res.ok, webhook_status: res.status }, res.ok ? 200 : 502)
+    return deliveryResponse(await sendClassified(send, payload), deliveryId, state, env.WEBHOOK_IDEMPOTENT === '1')
   },
+}
+
+const WEBHOOK_TIMEOUT_MS = 10_000
+
+/**
+ * Records the outcome and tells KluchForms what to do: 200 done; 503 retry
+ * later (the webhook never got it); 409 hold for the owner (it may have).
+ */
+export async function deliveryResponse(
+  outcome: Awaited<ReturnType<typeof sendClassified>>,
+  deliveryId: string,
+  state: { finish(key: string, outcome: 'done' | 'uncertain' | 'failed'): Promise<void> },
+  idempotent: boolean,
+): Promise<Response> {
+  if (outcome.kind === 'delivered') {
+    await state.finish(deliveryId, 'done')
+    return json({ delivered: true, webhook_status: outcome.status })
+  }
+  if (outcome.kind === 'failed') {
+    await state.finish(deliveryId, 'failed')
+    return json({ delivered: false, retryable: true, webhook_status: outcome.status ?? null, error: 'webhook not reached; retry later' }, 503)
+  }
+  await state.finish(deliveryId, 'uncertain')
+  return json({ delivered: false, webhook_status: outcome.status ?? null, error: 'downstream outcome uncertain' }, idempotent ? 502 : 409)
+}
+
+async function limitedText(request: Request): Promise<string | null> {
+  const reader = request.body?.getReader()
+  if (!reader) return ''
+  const chunks: Uint8Array[] = []; let size = 0
+  while (true) {
+    const part = await reader.read(); if (part.done) break
+    size += part.value.byteLength
+    if (size > 2 * 1024 * 1024) { await reader.cancel(); return null }
+    chunks.push(part.value)
+  }
+  const all = new Uint8Array(size); let offset = 0
+  for (const chunk of chunks) { all.set(chunk, offset); offset += chunk.length }
+  return new TextDecoder().decode(all)
 }

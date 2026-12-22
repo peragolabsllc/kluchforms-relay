@@ -1,6 +1,8 @@
 {
   // KluchForms relay. Runs in YOUR Cloudflare account and makes its own key on
-  // first start (kept in the RelayKeys Durable Object). Set WEBHOOK_URL.
+  // first start (kept in the RelayKeys Durable Object). Set the WEBHOOK_URL and
+  // RELAY_PAIRING_TOKEN secrets (32+ random characters). The Deploy to Cloudflare
+  // button asks for the secrets listed in .dev.vars.example. See README.md.
   "name": "kluchforms-relay",
   "main": "src/index.ts",
   "compatibility_date": "2026-09-01",
@@ -8,6 +10,8 @@
   "observability": { "enabled": false },
   "durable_objects": { "bindings": [{ "name": "KEYS", "class_name": "RelayKeys" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RelayKeys"] }],
+  // Set as secrets, never vars: `wrangler dev` warns when either is missing.
+  "secrets": { "required": ["WEBHOOK_URL", "RELAY_PAIRING_TOKEN"] },
   "vars": {
     // Leave as is. Only change for a self-hosted KluchForms.
     "KLUCHFORMS_ORIGIN": "https://kluchforms.com",

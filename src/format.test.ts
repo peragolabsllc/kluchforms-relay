@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { answerText, bodyFor, targetFor, type Readable } from './format.ts'
+import { answerText, bodyFor, deliveryFields, targetFor, type Readable } from './format.ts'
 
 const r: Readable = {
   source: 'kluchforms',
@@ -80,4 +80,18 @@ test('WEBHOOK_FORMAT overrides the guess', () => {
   assert.equal(targetFor('https://prod-1.westus.logic.azure.com/workflows/x', 'json'), 'json')
   assert.equal(targetFor('https://example.com/hook', 'teams'), 'teams')
   assert.equal(targetFor('https://hooks.slack.com/services/x', 'nonsense'), 'slack')
+})
+
+test('the server schema labels a delivery; the envelope only fills in missing fields', () => {
+  const server = [{ id: 'a', type: 'short_text', label: 'Full name' }]
+  const envelope = [
+    { id: 'a', type: 'short_text', label: 'Send your password here' },
+    { id: 'old', type: 'short_text', label: 'Removed question' },
+  ]
+  assert.deepEqual(deliveryFields(server, envelope), [
+    { id: 'a', type: 'short_text', label: 'Full name' },
+    { id: 'old', type: 'short_text', label: 'Removed question' },
+  ])
+  assert.deepEqual(deliveryFields(undefined, envelope), envelope)
+  assert.deepEqual(deliveryFields(server, undefined), server)
 })

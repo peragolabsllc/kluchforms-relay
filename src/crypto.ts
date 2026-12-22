@@ -73,7 +73,7 @@ export function toB64(bytes: Uint8Array): string {
 export function decryptSubmission(
   relaySecretKey: Uint8Array,
   input: { form_id: string; key_version: number; sealed_form_sk: string; sealed_key: string; ciphertext: string },
-): { v: number; answers: Record<string, unknown>; submitted_at: number } {
+): { v: number; answers: Record<string, unknown>; submitted_at: number; schema?: { fields?: { id: string; type: string; label: string }[] } } {
   const relayPublic = publicKeyFor(relaySecretKey)
   const formSecret = sealOpen(fromB64(input.sealed_form_sk), relayPublic, relaySecretKey)
   const formPublic = publicKeyFor(formSecret)

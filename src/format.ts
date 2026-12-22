@@ -128,3 +128,18 @@ function teamsCard(r: Readable) {
   if (r.answers.length > facts.length) body.push({ type: 'TextBlock', text: '…more answers in KluchForms', isSubtle: true, wrap: true })
   return { $schema: 'http://adaptivecards.io/schemas/adaptive-card.json', type: 'AdaptiveCard', version: '1.4', body }
 }
+
+export type SchemaField = { id: string; type: string; label: string }
+
+/**
+ * The fields to label a delivery with. KluchForms's schema snapshot for the
+ * response wins; the schema inside the respondent's envelope only fills in
+ * fields the snapshot lacks (a respondent must not relabel the owner's questions).
+ */
+export function deliveryFields(server: SchemaField[] | undefined, envelope: SchemaField[] | undefined): SchemaField[] {
+  const fields = [...(server ?? [])]
+  for (const f of envelope ?? []) {
+    if (f && typeof f.id === 'string' && !fields.some((s) => s.id === f.id)) fields.push(f)
+  }
+  return fields
+}
