@@ -27,6 +27,7 @@ import { decryptSubmission, fromB64, publicKeyFor, toB64 } from './crypto'
 import { bodyFor, deliveryFields, targetFor, type Readable } from './format'
 import { sameBinding, validBinding, tokenMatches, type Binding } from './ownership'
 import { sendClassified } from './delivery'
+import { createKeyCache } from './keycache'
 
 export interface Env {
   KEYS: DurableObjectNamespace<RelayKeys>
@@ -112,18 +113,28 @@ async function relaySecretKey(env: Env): Promise<Uint8Array> {
   return env.KEYS.get(env.KEYS.idFromName('relay')).secretKey()
 }
 
-let cachedKluchformsKey: { key: Uint8Array; at: number } | null = null
+/** One cache per KluchForms origin (a Worker's env does not change between requests). */
+const keyCaches = new Map<string, ReturnType<typeof createKeyCache>>()
 
-/** KluchForms's Ed25519 delivery key: pinned by config, else fetched and cached. */
+/**
+ * KluchForms's Ed25519 delivery key: pinned by config, else fetched and
+ * cached. `forceRefresh` (after a failed signature) is rate-limited inside
+ * the cache, so forged requests cannot make the relay refetch every time.
+ */
 async function kluchformsKey(env: Env, forceRefresh = false): Promise<Uint8Array> {
   if (env.KLUCHFORMS_PUBLIC_KEY) return fromB64(env.KLUCHFORMS_PUBLIC_KEY)
-  if (!forceRefresh && cachedKluchformsKey && Date.now() - cachedKluchformsKey.at < 3600_000) return cachedKluchformsKey.key
   const origin = (env.KLUCHFORMS_ORIGIN || 'https://kluchforms.com').replace(/\/$/, '')
-  const res = await fetch(`${origin}/.well-known/kluchforms-delivery-key`)
-  if (!res.ok) throw new Error(`could not fetch KluchForms key (HTTP ${res.status})`)
-  const body = (await res.json()) as { public_key: string }
-  cachedKluchformsKey = { key: fromB64(body.public_key), at: Date.now() }
-  return cachedKluchformsKey.key
+  let cache = keyCaches.get(origin)
+  if (!cache) {
+    cache = createKeyCache(async () => {
+      const res = await fetch(`${origin}/.well-known/kluchforms-delivery-key`)
+      if (!res.ok) throw new Error(`could not fetch KluchForms key (HTTP ${res.status})`)
+      const body = (await res.json()) as { public_key: string }
+      return fromB64(body.public_key)
+    })
+    keyCaches.set(origin, cache)
+  }
+  return cache(forceRefresh)
 }
 
 type Field = { id: string; type: string; label: string }
